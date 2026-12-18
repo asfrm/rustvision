@@ -25,7 +25,6 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 struct MonitorInfo {
     name: String,
-    is_primary: bool,
     label: String,
 }
 
@@ -100,14 +99,117 @@ impl I18n {
     }
 }
 
+fn preference() -> Option<std::path::PathBuf> {
+    Some(
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("RustVision")
+            .join("close-to-tray"),
+    )
+}
+
+fn make_tray() -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
+    use tray_icon::{
+        menu::{Menu, MenuItem},
+        Icon, TrayIconBuilder,
+    };
+    let menu = Menu::new();
+    menu.append(&MenuItem::with_id("open", "Open RustVision", true, None))?;
+    menu.append(&MenuItem::with_id("exit", "Exit", true, None))?;
+    let image = load_icon().ok_or("Missing icon")?;
+    Ok(TrayIconBuilder::new()
+        .with_tooltip("RustVision")
+        .with_menu(Box::new(menu))
+        .with_icon(Icon::from_rgba(image.rgba, image.width, image.height)?)
+        .build()?)
+}
+
+struct Device {
+    original: GammaRamp,
+    current: GammaRamp,
+    from: GammaRamp,
+    target: Option<GammaRamp>,
+    progress: f32,
+    restore_failed: bool,
+}
+impl Device {
+    fn new(original: GammaRamp) -> Self {
+        Self {
+            original,
+            current: original,
+            from: original,
+            target: None,
+            progress: 1.0,
+            restore_failed: false,
+        }
+    }
+    fn transition(&mut self, target: Option<GammaRamp>) {
+        self.restore_failed = false;
+        self.from = self.current;
+        self.target = target;
+        self.progress = 0.0;
+    }
+    fn advance(&mut self, write: impl FnOnce(&GammaRamp) -> bool) -> bool {
+        if self.progress >= 1.0 {
+            return true;
+        }
+        let progress = (self.progress + 1.0 / FADE_STEPS).min(1.0);
+        let target = self.target.as_ref().unwrap_or(&self.original);
+        let next = if progress >= 1.0 {
+            *target
+        } else {
+            lerp_ramp(&self.from, target, progress)
+        };
+        if !write(&next) {
+            return false;
+        }
+        self.progress = progress;
+        self.current = next;
+        true
+    }
+}
+
+fn gamma(name: &str, value: Option<&GammaRamp>) -> Option<GammaRamp> {
+    let wide = to_wide(name);
+    let mut buffer = value.copied().unwrap_or([0; 768]);
+    unsafe {
+        let dc = CreateDCW(null_mut(), wide.as_ptr(), null_mut(), null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let ptr = buffer.as_mut_ptr().cast();
+        let ok = if value.is_some() {
+            SetDeviceGammaRamp(dc, ptr)
+        } else {
+            GetDeviceGammaRamp(dc, ptr)
+        };
+        DeleteDC(dc);
+        (ok != 0).then_some(buffer)
+    }
+}
+
+impl AppState {
+    fn restore(&mut self) {
+        for (name, d) in &self.ramps {
+            if gamma(name, Some(&d.original)).is_none() {
+                eprintln!("Cannot restore {name}");
+            }
+        }
+    }
+}
+
 struct AppState {
     settings: DisplaySettings,
     is_active: bool,
-    original_ramps: HashMap<String, GammaRamp>,
+    ramps: HashMap<String, Device>,
     cached_ramp: GammaRamp,
-    fade_from: Option<GammaRamp>,
-    fade_to: Option<GammaRamp>,
-    fade_progress: f32,
+    failed: bool,
+    tray_available: bool,
+    close_to_tray: bool,
+    save_failed: bool,
+    quitting: bool,
+    hidden: bool,
+
+    start: std::time::Instant,
     monitors: Vec<MonitorInfo>,
     selected_monitors: Vec<bool>,
     select_all: bool,
@@ -128,11 +230,18 @@ impl Default for AppState {
         let mut me = Self {
             settings,
             is_active: false,
-            original_ramps: HashMap::new(),
+            ramps: HashMap::new(),
             cached_ramp: calculate_ramp(&settings),
-            fade_from: None,
-            fade_to: None,
-            fade_progress: 1.0,
+            failed: false,
+            tray_available: false,
+            close_to_tray: preference()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .as_deref()
+                != Some("false"),
+            save_failed: false,
+            quitting: false,
+            hidden: false,
+            start: std::time::Instant::now(),
             monitors: Vec::new(),
             selected_monitors: Vec::new(),
             select_all: true,
@@ -212,7 +321,7 @@ impl AppState {
                     } else {
                         format!("Monitor {}", dev_num + 1)
                     };
-                    self.monitors.push(MonitorInfo { name, is_primary, label });
+                    self.monitors.push(MonitorInfo { name, label });
                     self.selected_monitors.push(is_primary);
                 }
                 dev_num += 1;
@@ -221,7 +330,6 @@ impl AppState {
         if self.monitors.is_empty() {
             self.monitors.push(MonitorInfo {
                 name: "DISPLAY".to_string(),
-                is_primary: true,
                 label: "Default Display".to_string(),
             });
             self.selected_monitors.push(true);
@@ -241,140 +349,58 @@ impl AppState {
         }
     }
 
-    fn save_original_ramps(&mut self, devices: &[String]) {
-        for name in devices {
-            if self.original_ramps.contains_key(name) {
-                continue;
-            }
-            unsafe {
-                let wide = to_wide(name);
-                let hdc = CreateDCW(null_mut(), wide.as_ptr(), null_mut(), null_mut());
-                if !hdc.is_null() {
-                    let mut current: GammaRamp = [0; 768];
-                    if GetDeviceGammaRamp(hdc, current.as_mut_ptr() as *mut _) != 0 {
-                        self.original_ramps.insert(name.clone(), current);
-                    }
-                    DeleteDC(hdc);
-                }
-            }
-        }
-    }
-
-    fn apply_ramp_to_device(&self, ramp: &GammaRamp, device_name: &str) {
-        unsafe {
-            let wide = to_wide(device_name);
-            let hdc = CreateDCW(null_mut(), wide.as_ptr(), null_mut(), null_mut());
-            if !hdc.is_null() {
-                SetDeviceGammaRamp(hdc, ramp.as_ptr() as *mut _);
-                DeleteDC(hdc);
-            }
-        }
-    }
-
-    fn apply_ramp(&self, ramp: &GammaRamp, devices: &[String]) {
-        for info in &self.monitors {
-            if devices.contains(&info.name) {
-                self.apply_ramp_to_device(ramp, &info.name);
-            }
-        }
-    }
-
-    fn restore_originals(&self, devices: &[String]) {
-        for info in &self.monitors {
-            if devices.contains(&info.name) {
-                if let Some(original) = self.original_ramps.get(&info.name) {
-                    self.apply_ramp_to_device(original, &info.name);
-                }
-            }
-        }
-    }
-
     fn activate(&mut self) {
-        if self.is_active {
-            return;
-        }
-        let devices = self.get_selected_devices();
-        self.save_original_ramps(&devices);
-
-        let from = self.original_ramps.values().next().copied().unwrap_or(calculate_ramp(&DisplaySettings::default()));
-        self.fade_from = Some(from);
-        self.fade_to = Some(self.cached_ramp);
-        self.fade_progress = 0.0;
-        self.is_active = true;
-    }
-
-    fn deactivate(&mut self) {
-        if !self.is_active {
-            return;
-        }
-        let devices = self.get_selected_devices();
-
-        let current = if self.fade_progress < 1.0 {
-            match (&self.fade_from, &self.fade_to) {
-                (Some(from), Some(to)) => lerp_ramp(from, to, self.fade_progress),
-                _ => self.cached_ramp,
+        self.failed = false;
+        let selected = self.get_selected_devices();
+        for (name, d) in &mut self.ramps {
+            if !selected.contains(name) {
+                d.transition(None);
             }
-        } else {
-            self.cached_ramp
-        };
-
-        self.save_original_ramps(&devices);
-
-        if let Some(original) = self.original_ramps.values().next().copied() {
-            self.fade_from = Some(current);
-            self.fade_to = Some(original);
-            self.fade_progress = 0.0;
-        } else {
-            self.restore_originals(&devices);
-            self.fade_from = None;
-            self.fade_to = None;
-            self.fade_progress = 1.0;
         }
         self.is_active = false;
+        for name in selected {
+            if !self.ramps.contains_key(&name) {
+                let Some(original) = gamma(&name, None) else {
+                    self.failed = true;
+                    continue;
+                };
+                self.ramps.insert(name.clone(), Device::new(original));
+            }
+            self.ramps
+                .get_mut(&name)
+                .unwrap()
+                .transition(Some(self.cached_ramp));
+            self.is_active = true;
+        }
     }
-
+    fn deactivate(&mut self) {
+        self.is_active = false;
+        for d in self.ramps.values_mut() {
+            d.transition(None);
+        }
+    }
     fn refresh_ramp(&mut self) {
         self.cached_ramp = calculate_ramp(&self.settings);
         if self.is_active {
-            let current = if self.fade_progress < 1.0 {
-                match (&self.fade_from, &self.fade_to) {
-                    (Some(from), Some(to)) => lerp_ramp(from, to, self.fade_progress),
-                    _ => self.cached_ramp,
-                }
-            } else {
-                self.cached_ramp
-            };
-            self.fade_from = Some(current);
-            self.fade_to = Some(self.cached_ramp);
-            self.fade_progress = 0.0;
+            self.activate();
         }
     }
-
     fn reset(&mut self) {
         self.settings = DisplaySettings::default();
         self.refresh_ramp();
     }
-
     fn tick_fade(&mut self) {
-        if self.fade_progress >= 1.0 {
-            return;
-        }
-        self.fade_progress += 1.0 / FADE_STEPS;
-        if self.fade_progress >= 1.0 {
-            self.fade_progress = 1.0;
-            if let Some(to) = self.fade_to {
-                let devices = self.get_selected_devices();
-                self.apply_ramp(&to, &devices);
+        self.ramps.retain(|name, d| {
+            if !d.advance(|next| gamma(name, Some(next)).is_some()) {
+                self.failed = true;
+                d.target = None;
+                d.progress = 1.0;
+                d.restore_failed = true;
+                return gamma(name, Some(&d.original)).is_none();
             }
-        } else {
-            let ramp = lerp_ramp(
-                &self.fade_from.unwrap_or(self.cached_ramp),
-                &self.fade_to.unwrap_or(self.cached_ramp),
-                self.fade_progress,
-            );
-            let devices = self.get_selected_devices();
-            self.apply_ramp(&ramp, &devices);
-        }
+            d.target.is_some() || d.progress < 1.0 || d.restore_failed
+        });
+        self.is_active = self.ramps.values().any(|d| d.target.is_some());
     }
 
     fn get_foreground_process(&self) -> String {
@@ -393,7 +419,7 @@ impl AppState {
                 if len > 0 {
                     return String::from_utf16_lossy(&buf[..len as usize])
                         .split('\\')
-                        .last()
+                        .next_back()
                         .unwrap_or_default()
                         .to_string();
                 }
@@ -423,10 +449,92 @@ impl AppState {
     }
 }
 
-impl eframe::App for AppState {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let now = ctx.input(|i| i.time);
+use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
+use std::sync::{Arc, Mutex};
+use winapi::shared::windef::HWND;
+use winapi::um::winuser::{
+    PostMessageW, SetForegroundWindow, ShowWindowAsync, SW_HIDE, SW_RESTORE, WM_CLOSE,
+};
 
+struct Window {
+    _tray: Option<tray_icon::TrayIcon>,
+    state: Arc<Mutex<AppState>>,
+    stop: std::sync::mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl Window {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let RawWindowHandle::Win32(handle) = cc.raw_window_handle() else {
+            unreachable!()
+        };
+        let address = handle.hwnd as usize;
+        let tray = make_tray().ok();
+        let state = Arc::new(Mutex::new(AppState {
+            tray_available: tray.is_some(),
+            ..Default::default()
+        }));
+        let shared = state.clone();
+        let (stop, rx) = std::sync::mpsc::channel();
+        // Hidden windows receive no repaint events. Keep polling independently.
+        let worker = std::thread::spawn(move || {
+            let hwnd = address as HWND;
+            while rx
+                .recv_timeout(std::time::Duration::from_millis(32))
+                .is_err()
+            {
+                let mut app = shared.lock().unwrap();
+                while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+                    match event.id.as_ref() {
+                        "open" => unsafe {
+                            app.hidden = false;
+                            ShowWindowAsync(hwnd, SW_RESTORE);
+                            SetForegroundWindow(hwnd);
+                        },
+                        "exit" => unsafe {
+                            app.quitting = true;
+                            app.hidden = false;
+                            ShowWindowAsync(hwnd, SW_RESTORE);
+                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        },
+                        _ => {}
+                    }
+                }
+                if app.hidden {
+                    app.poll();
+                }
+            }
+        });
+        Self {
+            _tray: tray,
+            state,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore();
+    }
+}
+impl eframe::App for Window {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let RawWindowHandle::Win32(handle) = frame.raw_window_handle() else {
+            unreachable!()
+        };
+        self.state.lock().unwrap().render(ctx, handle.hwnd.cast());
+    }
+}
+impl AppState {
+    fn poll(&mut self) {
+        let now = self.start.elapsed().as_secs_f64();
         if let Some(target) = &self.waiting_for_key {
             for key_code in 8..255 {
                 if unsafe { GetAsyncKeyState(key_code) } as u16 & 0x8000 != 0 {
@@ -471,7 +579,23 @@ impl eframe::App for AppState {
         }
 
         self.tick_fade();
-
+    }
+    fn render(&mut self, ctx: &egui::Context, hwnd: HWND) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.close_to_tray
+            && self.tray_available
+            && !self.quitting
+        {
+            self.waiting_for_key = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Use native visibility for both directions. Winit caches visibility
+            // and skips subsequent hides after a native restore.
+            self.hidden = unsafe { ShowWindowAsync(hwnd, SW_HIDE) != 0 };
+        }
+        if self.hidden {
+            return;
+        }
+        self.poll();
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.heading("RustVision");
@@ -519,17 +643,20 @@ impl eframe::App for AppState {
 
                 let mut select_all = self.select_all;
                 ui.horizontal(|ui| {
-                    if ui.checkbox(&mut select_all, I18n::tr(&self.lang, "monitorAll")).changed() {
+                    if ui
+                        .checkbox(&mut select_all, I18n::tr(&self.lang, "monitorAll"))
+                        .changed()
+                    {
                         self.select_all = select_all;
-                        if select_all && self.is_active {
-                            self.deactivate();
+                        if self.is_active {
                             self.activate();
                         }
                     }
                 });
 
                 if !self.select_all {
-                    let labels: Vec<String> = self.monitors.iter().map(|m| m.label.clone()).collect();
+                    let labels: Vec<String> =
+                        self.monitors.iter().map(|m| m.label.clone()).collect();
                     let mut monitor_changed = false;
                     for (i, label) in labels.iter().enumerate() {
                         let r = ui.checkbox(&mut self.selected_monitors[i], label);
@@ -538,7 +665,6 @@ impl eframe::App for AppState {
                         }
                     }
                     if monitor_changed && self.is_active {
-                        self.deactivate();
                         self.activate();
                     }
                 }
@@ -552,29 +678,37 @@ impl eframe::App for AppState {
             let gamma_resp = ui.add(
                 egui::Slider::new(&mut gamma_adj, -2.5..=2.5)
                     .text(&gamma_label)
-                    .step_by(0.1)
+                    .step_by(0.1),
             );
             if gamma_resp.changed() {
                 self.settings.gamma = DisplaySettings::gamma_from_adj(gamma_adj);
             }
 
             let mut brightness_val = self.settings.brightness_pct;
-            let brightness_label = format!("{}: {}%", I18n::tr(&self.lang, "brightness"), brightness_val.round() as i32);
+            let brightness_label = format!(
+                "{}: {}%",
+                I18n::tr(&self.lang, "brightness"),
+                brightness_val.round() as i32
+            );
             let brightness_resp = ui.add(
                 egui::Slider::new(&mut brightness_val, 0.0..=100.0)
                     .text(&brightness_label)
-                    .step_by(1.0)
+                    .step_by(1.0),
             );
             if brightness_resp.changed() {
                 self.settings.brightness_pct = brightness_val;
             }
 
             let mut contrast_val = self.settings.contrast_pct;
-            let contrast_label = format!("{}: {}%", I18n::tr(&self.lang, "contrast"), contrast_val.round() as i32);
+            let contrast_label = format!(
+                "{}: {}%",
+                I18n::tr(&self.lang, "contrast"),
+                contrast_val.round() as i32
+            );
             let contrast_resp = ui.add(
                 egui::Slider::new(&mut contrast_val, 0.0..=100.0)
                     .text(&contrast_label)
-                    .step_by(1.0)
+                    .step_by(1.0),
             );
             if contrast_resp.changed() {
                 self.settings.contrast_pct = contrast_val;
@@ -586,6 +720,49 @@ impl eframe::App for AppState {
 
             ui.add_space(6.0);
 
+            let ru = self.lang == Lang::Ru;
+            if self.tray_available {
+                if ui
+                    .checkbox(
+                        &mut self.close_to_tray,
+                        if ru {
+                            "Сворачивать в трей при закрытии"
+                        } else {
+                            "Close to tray"
+                        },
+                    )
+                    .changed()
+                {
+                    self.save_failed = preference().is_none_or(|path| {
+                        std::fs::create_dir_all(path.parent().unwrap())
+                            .and_then(|_| std::fs::write(path, self.close_to_tray.to_string()))
+                            .is_err()
+                    });
+                }
+            } else {
+                ui.label(if ru {
+                    "Трей недоступен"
+                } else {
+                    "Tray unavailable. Closing exits."
+                });
+            }
+            if self.save_failed {
+                ui.label(if ru {
+                    "Настройка не сохранена"
+                } else {
+                    "Could not save setting"
+                });
+            }
+            if self.failed {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    if ru {
+                        "Ошибка гаммы дисплея"
+                    } else {
+                        "Display gamma operation failed"
+                    },
+                );
+            }
             ui.horizontal(|ui| {
                 if ui.button(I18n::tr(&self.lang, "reset")).clicked() {
                     self.reset();
@@ -601,7 +778,12 @@ impl eframe::App for AppState {
             });
         });
 
-        ctx.request_repaint();
+        let fading = self.ramps.values().any(|d| d.progress < 1.0);
+        ctx.request_repaint_after(std::time::Duration::from_millis(if fading {
+            16
+        } else {
+            50
+        }));
     }
 }
 
@@ -622,7 +804,7 @@ fn main() -> Result<(), eframe::Error> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([370.0, 500.0])
+            .with_inner_size([370.0, 560.0])
             .with_resizable(false)
             .with_icon(icon_data),
         ..Default::default()
@@ -631,6 +813,35 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "RustVision",
         options,
-        Box::new(|_cc| Box::new(AppState::default())),
+        Box::new(|_cc| Box::new(Window::new(_cc))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restores_each_monitor_after_interrupted_fade() {
+        for n in [200, 900] {
+            let mut d = Device::new([n; 768]);
+            d.transition(Some([3000; 768]));
+            assert!(d.advance(|_| true));
+            assert_ne!(d.current, d.original);
+            let current = d.current;
+            d.transition(None);
+            assert_eq!(d.from, current);
+            for _ in 0..45 {
+                assert!(d.advance(|_| true));
+            }
+            assert_eq!(d.current, [n; 768]);
+        }
+    }
+    #[test]
+    fn failed_write_preserves_last_applied_ramp() {
+        let mut d = Device::new([200; 768]);
+        d.transition(Some([3000; 768]));
+        assert!(!d.advance(|_| false));
+        assert_eq!(d.current, d.original);
+        assert_eq!(d.progress, 0.0);
+    }
 }

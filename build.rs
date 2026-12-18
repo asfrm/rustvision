@@ -8,7 +8,7 @@ fn main() {
 <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
         <requestedPrivileges>
-            <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+            <requestedExecutionLevel level="asInvoker" uiAccess="false" />
         </requestedPrivileges>
     </security>
 </trustInfo>
